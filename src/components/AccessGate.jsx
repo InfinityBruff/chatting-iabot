@@ -16,6 +16,7 @@ const OAuthConsent=lazy(()=>import('./OAuthConsent.jsx'));
 import MyDisplayName from './MyDisplayName.jsx';
 import {teamRoles as roles} from '../team.js';
 import {startAccessReadPoll} from '../access-read-poll.js';
+import {accessQuotaMessage} from '../startup-read-error.js';
 let welcomeArtPrimed=false;
 function primeWelcomeArt(){if(welcomeArtPrimed)return;welcomeArtPrimed=true;try{const image=new Image();image.decoding='async';image.fetchPriority='low';image.sizes='(max-width: 640px) calc(100vw - 40px), (max-height: 740px) 62vh, 620px';image.srcset='/brand/bruff-welcome-640.webp 640w, /brand/bruff-welcome-full.webp 1254w';image.src='/brand/bruff-welcome-640.webp'}catch{}}
 function WorkspaceEntry({entryToken,actor,workspace,onCommit,...props}){
@@ -48,7 +49,36 @@ function AccessContent(){
   const onVisible=()=>polling.resume();document.addEventListener('visibilitychange',onVisible);
   return()=>{polling.stop();document.removeEventListener('visibilitychange',onVisible)};
  },[session?.user?.id,flow]);
- async function login(event){event.preventDefault();primeWelcomeArt();const attempt=++loginAttempt.current;setBusy(true);setError('');const form=event.currentTarget;const email=form.elements.email.value.trim(),password=form.elements.password.value;try{const {data,error}=await authClient.auth.signInWithPassword({email,password});if(attempt!==loginAttempt.current)return;if(error)setError('No se pudo iniciar sesión. Comprueba el correo y la contraseña o inténtalo más tarde.');else{const entry=confirmedLoginWelcome(data,{attempt,currentAttempt:loginAttempt.current,currentActor:identity.current,flow});if(entry){setWelcomeCommit(null);setWelcome(entry)}}}catch{if(attempt===loginAttempt.current)setError('No se pudo conectar con el servicio de acceso.');}finally{form.elements.password.value='';if(attempt===loginAttempt.current)setBusy(false)}}
+ async function login(event){
+  event.preventDefault();
+  primeWelcomeArt();
+  const attempt = ++loginAttempt.current;
+  setBusy(true);
+  setError('');
+  const form = event.currentTarget;
+  const email = form.elements.email.value.trim();
+  const password = form.elements.password.value;
+  try {
+   const {data,error} = await authClient.auth.signInWithPassword({email,password});
+   if (attempt !== loginAttempt.current) return;
+   if (error) {
+    setError(Number(error.status) === 402
+     ? accessQuotaMessage
+     : 'No se pudo iniciar sesión. Comprueba el correo y la contraseña o inténtalo más tarde.');
+    return;
+   }
+   const entry = confirmedLoginWelcome(data,{attempt,currentAttempt:loginAttempt.current,currentActor:identity.current,flow});
+   if (entry) {
+    setWelcomeCommit(null);
+    setWelcome(entry);
+   }
+  } catch {
+   if (attempt === loginAttempt.current) setError('No se pudo conectar con el servicio de acceso.');
+  } finally {
+   form.elements.password.value = '';
+   if (attempt === loginAttempt.current) setBusy(false);
+  }
+ }
  async function logout(){loginAttempt.current++;setWelcome(null);setWelcomeCommit(null);setBusy(true);setError('');try{const {error}=await authClient.auth.signOut({scope:'local'});if(error)throw error;setSession(null);setWorkspaces(null);}catch{setError('No se pudo cerrar la sesión. Inténtalo de nuevo.');}finally{setBusy(false)}}
  const live=workspaces?.find(w=>w.id===liveWorkspace);
  const savedAgency=session?readSession(sessionKey(session.user.id,'','agency')):null;
