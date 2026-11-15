@@ -1,4 +1,5 @@
 import {combineNotifications} from './notification-state.js';
+import {startEventModelPolling} from './notification-event-poll.js';
 
 const headTypes=['','purchases','tip'];
 const cancelled=()=>Object.assign(Error('Consulta cancelada'),{name:'AbortError'});
@@ -68,15 +69,51 @@ export async function collectNotificationUpdates({request,requestHeads,known,bas
  return {incoming:results.reduce((rows,r)=>r.status==='fulfilled'?combineNotifications(rows,r.value.rows):rows,[]),head:results[0].status==='fulfilled'?results[0].value.head:null,error:results.some(r=>r.status==='rejected')?'No se pudo comprobar toda la actividad. Se reintentará automáticamente.':'',...(retryAfter?{retryAfter}:{})};
 }
 
-export function startModelPolling({ids,poll,visible=()=>true,schedule=setTimeout,cancel=clearTimeout,interval=20000,now=Date.now}){
- let stopped=false;const timers=new Map(),running=new Set(),blockedUntil=new Map();
+export function startModelPolling(options){
+ if(options.notificationEvents===true)return startEventModelPolling(options);
+ const {ids,poll,visible=()=>true,schedule=setTimeout,cancel=clearTimeout,interval=20000,backgroundInterval=interval,foreground=true,now=Date.now}=options;
+ let started=false,stopped=false,foregroundActive=foreground;
+ const timers=new Map(),running=new Set(),blockedUntil=new Map(),lastStarted=new Map(),lastFinished=new Map();
+ const cadence=()=>foregroundActive?interval:backgroundInterval;
+ function queue(id,at){
+  cancel(timers.get(id));
+  if(!stopped)timers.set(id,schedule(()=>tick(id),Math.min(Math.max(0,at-now()),2147483647)));
+ }
+ function queueNext(id){
+  const next=(visible()?lastFinished.get(id)??now():now())+cadence();
+  queue(id,Math.max(next,blockedUntil.get(id)||0));
+ }
  async function tick(id){
   if(stopped||running.has(id))return;
-  cancel(timers.get(id));const wait=(blockedUntil.get(id)||0)-now();if(wait>0){timers.set(id,schedule(()=>tick(id),Math.min(wait,2147483647)));return}running.add(id);
-  let delay=interval;
-  try{if(visible()){const result=await poll(id);if(Number.isFinite(result?.retryAfter)&&result.retryAfter>0){delay=Math.max(interval,result.retryAfter*1000);blockedUntil.set(id,now()+result.retryAfter*1000)}}}finally{running.delete(id);if(!stopped)timers.set(id,schedule(()=>tick(id),Math.min(delay,2147483647)))}
+  cancel(timers.get(id));
+  if(!visible()){queueNext(id);return}
+  const retryAt=blockedUntil.get(id)||0;
+  if(retryAt>now()){queue(id,retryAt);return}
+  running.add(id);
+  lastStarted.set(id,now());
+  try{
+   const result=await poll(id);
+   if(Number.isFinite(result?.retryAfter)&&result.retryAfter>0)blockedUntil.set(id,now()+result.retryAfter*1000);
+  }finally{
+   running.delete(id);
+   lastFinished.set(id,now());
+   if(!stopped)queueNext(id);
+  }
  }
  // Start in a microtask so the hook has installed its state and cleanup first.
- queueMicrotask(()=>{if(!stopped)ids.forEach(id=>void tick(id))});
- return {refresh:()=>ids.forEach(id=>void tick(id)),stop:()=>{stopped=true;timers.forEach(cancel);timers.clear()}};
+ queueMicrotask(()=>{if(!stopped){started=true;ids.forEach(id=>void tick(id))}});
+ return {
+  refresh:()=>ids.forEach(id=>void tick(id)),
+  refreshIfStale(model){
+   if(!started||stopped||!visible())return;
+   // Focus and visibility can change together. Share a just-started head read.
+   for(const id of ids)if((!model||id===model)&&now()-(lastStarted.get(id)??-Infinity)>=1500)void tick(id);
+  },
+  setForeground(value){
+   if(stopped||foregroundActive===value)return;
+   foregroundActive=value;
+   if(started)for(const id of ids)if(!running.has(id))queueNext(id);
+  },
+  stop(){stopped=true;timers.forEach(cancel);timers.clear()},
+ };
 }

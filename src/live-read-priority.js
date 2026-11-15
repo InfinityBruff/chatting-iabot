@@ -17,7 +17,7 @@ export function pageReadPriority(operation,{cursor,background,preparing=false,pr
  if(preparing)return 'history-prepare';
  if(cursor){
   if(operation==='messages')return 'history';
-  if(operation==='inbox'&&['background','pagination','prefetch'].includes(priority))return priority;
+  if(operation==='inbox'&&['background','pagination','prefetch','scroll-page'].includes(priority))return priority;
   return 'pagination';
  }
  if(background)return 'refresh';
@@ -27,7 +27,7 @@ export function pageReadPriority(operation,{cursor,background,preparing=false,pr
  return operation==='messages'?'conversation':secondaryReads.has(operation)?'background':'interactive';
 }
 export function scheduleLiveRead(scheduler,operation,run,{active,priority}={},args={}){
- if(fanVisibleRead(operation,args,priority))return scheduler.primary(run,active,'fan-visible');
+ if(fanVisibleRead(operation,args,priority))return scheduler.primary(run,active,operation==='fan_profile'?'fan-profile':'fan-visible');
  if(priority==='fan-visible')priority=undefined;
  if(operation==='inbox'&&(priority==='background'||priority==='prefetch'))return scheduler.secondary(run,active,priority);
  return secondaryReads.has(operation)?scheduler.secondary(run,active,priority):foregroundReads.has(operation)?scheduler.primary(run,active,priority):run();

@@ -72,7 +72,32 @@ export default function LiveWorkspace({workspace,onBack,currentUserId}){
  const viewKey=sessionKey(currentUserId,workspace.id);
  const saved=useRef(readSession(viewKey,{}));
  const [accounts,setAccounts]=useState(null),[selected,setSelected]=useState(saved.current?.account||''),[tab,setTab]=useState(saved.current?.tab||'chat'),[collapsed,setCollapsed]=useState(saved.current?.collapsed??false),[writeEnabled,setWriteEnabled]=useState(false),[chatBlocked,setChatBlocked]=useState(false),[error,setError]=useState('');
- useEffect(()=>{const polling=startAccessReadPoll({read:()=>liveRequest(workspace.id,'accounts'),onValue:r=>{setAccounts(previous=>JSON.stringify(previous)===JSON.stringify(r.accounts)?previous:r.accounts);setWriteEnabled(r.writeEnabled===true);setChatBlocked(r.chatSafety?.blocked===true);setError('')},onError:e=>{setAccounts(null);setWriteEnabled(false);setChatBlocked(true);setError(e.message)}});const visible=()=>polling.resume();document.addEventListener('visibilitychange',visible);return()=>{polling.stop();document.removeEventListener('visibilitychange',visible)}},[workspace.id]);
+ useEffect(() => {
+  const polling = startAccessReadPoll({
+   // Team managers cannot change the owner's grants. Worker notices keep their
+   // existing cadence, and every request still checks current server access.
+   interval: workspace.role === 'owner' ? 30000 : 5000,
+   read: () => liveRequest(workspace.id, 'accounts'),
+   onValue: result => {
+    setAccounts(previous => JSON.stringify(previous) === JSON.stringify(result.accounts) ? previous : result.accounts);
+    setWriteEnabled(result.writeEnabled === true);
+    setChatBlocked(result.chatSafety?.blocked === true);
+    setError('');
+   },
+   onError: error => {
+    setAccounts(null);
+    setWriteEnabled(false);
+    setChatBlocked(true);
+    setError(error.message);
+   },
+  });
+  const recheck = () => polling.resume();
+  document.addEventListener('visibilitychange', recheck);
+  return () => {
+   polling.stop();
+   document.removeEventListener('visibilitychange', recheck);
+  };
+ }, [workspace.id, workspace.role]);
  const available=accounts||[];
  const sections=navigationSections(workspace.role,available),view=resolveSection(tab,workspace.role,available);
  const account=sectionAccount(view,available,selected);

@@ -26,6 +26,59 @@ test('partial notification quota failures preserve results and delay polling; re
  now=180000;await job();assert.equal(calls,2);controller.stop();
 });
 
+function pollingClock(){
+ let time=0,sequence=0;
+ const jobs=new Map();
+ return {
+  now:()=>time,
+  advanceTo(next){time=next},
+  schedule(task,delay){const key=++sequence;jobs.set(key,{task,at:time+delay});return key},
+  cancel:key=>jobs.delete(key),
+  next:()=>Math.min(...[...jobs.values()].map(job=>job.at)),
+  async fire(){
+   const [key,job]=[...jobs].sort((a,b)=>a[1].at-b[1].at)[0];
+   jobs.delete(key);
+   time=Math.max(time,job.at);
+   await job.task();
+  },
+ };
+}
+
+test('opening Notifications refreshes the same grouped collector once and leaving restores the sixty-second interval',async()=>{
+ const clock=pollingClock(),headReads=[],known=new Set(),noticed=[];
+ const controller=startModelPolling({ids:['A'],...clock,foreground:false,backgroundInterval:60000,async poll(){
+  const result=await collectNotificationUpdates({known,baseline:0,request:()=>assert.fail('unexpected cursor read'),requestHeads:async()=>{
+   headReads.push(clock.now());
+   const notifications=clock.now()===0?[row('seen')]:[row('new'),row('seen')];
+   return {data:{heads:[{type:'',data:page(notifications).data},{type:'purchases',data:page().data},{type:'tip',data:page().data}]}};
+  }});
+  for(const item of result.incoming)if(!known.has(item.id)){known.add(item.id);noticed.push(item.id)}
+ }});
+ await flush();assert.deepEqual(headReads,[0]);assert.equal(clock.next(),60000);
+ clock.advanceTo(35000);controller.setForeground(true);controller.refreshIfStale();controller.refreshIfStale();await flush();
+ assert.deepEqual(headReads,[0,35000]);assert.equal(clock.next(),55000);assert.deepEqual(noticed,['seen','new']);
+ await clock.fire();assert.deepEqual(headReads,[0,35000,55000]);assert.equal(clock.next(),75000);assert.deepEqual(noticed,['seen','new']);
+ controller.setForeground(false);assert.equal(clock.next(),115000);
+ controller.stop();assert.equal(clock.next(),Infinity);
+});
+
+test('visible resume, cadence changes and selected model refresh cannot bypass provider cooldown',async()=>{
+ const clock=pollingClock(),calls=[];let visible=true;
+ const controller=startModelPolling({ids:['A','B'],...clock,visible:()=>visible,foreground:false,backgroundInterval:60000,async poll(model){
+  calls.push([model,clock.now()]);
+  return model==='A'&&clock.now()===0?{retryAfter:90}:{};
+ }});
+ await flush();assert.deepEqual(calls,[['A',0],['B',0]]);
+ clock.advanceTo(30000);controller.setForeground(true);controller.refreshIfStale('A');await flush();
+ assert.deepEqual(calls,[['A',0],['B',0]]);
+ visible=false;clock.advanceTo(40000);controller.refreshIfStale();await flush();assert.equal(calls.length,2);
+ visible=true;clock.advanceTo(50000);controller.refreshIfStale();controller.refreshIfStale();await flush();
+ assert.deepEqual(calls,[['A',0],['B',0],['B',50000]]);
+ await clock.fire();assert.deepEqual(calls.at(-1),['B',70000]);
+ await clock.fire();assert.deepEqual(calls.at(-1),['A',90000]);
+ controller.stop();
+});
+
 test('general and purchase pages publish before a delayed tip while the final result stays unchanged',async()=>{
  const tip=deferred(),published=[],known=new Set(),responses={'':page([row('general'),row('payment')]),purchases:page([{...row('payment'),text:'same provider event'}]),tip:page([row('tip')])};let finished=false;
  const pending=collectNotificationUpdates({known,baseline:0,request:({type})=>type==='tip'?tip.promise:Promise.resolve(responses[type||'']),onPage:value=>published.push(value)}).then(value=>{finished=true;return value});

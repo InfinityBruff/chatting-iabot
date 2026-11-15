@@ -22,7 +22,12 @@ export function createInboxWindow({load,initial={},savedLimit=null,onCommit=()=>
   if(!cursor||phase.seen.has(cursor)||phase.turns>=INBOX_WINDOW_MAX_PAGES){blocked=true;finish();return}
   const token={cursor,revision:input.pageRevision||0,generation};request=token;running=true;emit();
   const current=()=>active&&generation===token.generation;
-  Promise.resolve().then(()=>{if(!current()||request!==token)return false;phase.turns++;return load(cursor,{priority:'pagination'})}).then(accepted=>{if(!current())return;token.accepted=accepted===true;if(request===token&&!accepted)request=null}).catch(()=>{if(current()&&request===token)request=null}).finally(()=>{if(!current())return;running=false;emit();if(token.accepted&&request!==token)drive()});
+  Promise.resolve().then(()=>{
+   if(!current()||request!==token)return false;
+   const priority=phase.kind==='manual'&&phase.turns===0?'scroll-page':'pagination';
+   phase.turns++;
+   return load(cursor,{priority});
+  }).then(accepted=>{if(!current())return;token.accepted=accepted===true;if(request===token&&!accepted)request=null}).catch(()=>{if(current()&&request===token)request=null}).finally(()=>{if(!current())return;running=false;emit();if(token.accepted&&request!==token)drive()});
  }
  emit();
  return {

@@ -18,20 +18,22 @@ test('the foreground JSON flag is derived from eligible client intent and cannot
  assert.deepEqual(liveReadArgs('fan_spend_batch',{user_ids:Array(21).fill('123'),foreground:true},{priority:'fan-visible'}),{user_ids:Array(21).fill('123')});
  const routes=[],scheduler={primary:(_run,_active,priority)=>routes.push(['primary',priority]),secondary:(_run,_active,priority)=>routes.push(['secondary',priority])};
  scheduleLiveRead(scheduler,'fan_profile',()=>{}, {priority:'fan-visible'}, {conversation_id:'123'});scheduleLiveRead(scheduler,'fan_spend_batch',()=>{}, {priority:'fan-visible'}, {user_ids:['123']});scheduleLiveRead(scheduler,'presence',()=>{}, {priority:'fan-visible'});scheduleLiveRead(scheduler,'fan_activity',()=>{}, {priority:'fan-visible'}, {conversation_id:'123'});scheduleLiveRead(scheduler,'fan_activity',()=>{}, {priority:'fan-visible'}, {conversation_id:'123',cursor:'next'});scheduleLiveRead(scheduler,'earnings',()=>{}, {priority:'fan-visible'}, {category:'total'});
- assert.deepEqual(routes,[['primary','fan-visible'],['primary','fan-visible'],['primary','fan-visible'],['primary','fan-visible'],['secondary',undefined],['secondary',undefined]]);
+ assert.deepEqual(routes,[['primary','fan-profile'],['primary','fan-visible'],['primary','fan-visible'],['primary','fan-visible'],['secondary',undefined],['secondary',undefined]]);
 });
 test('automatic inbox cursor admission also marks the provider read background without changing manual pages',()=>{
  for(const priority of ['background','prefetch'])assert.equal(pageReadBackground('inbox',{cursor:'next',priority:pageReadPriority('inbox',{cursor:'next',priority})}),true);
- for(const priority of [undefined,'pagination','selected','interactive'])assert.equal(pageReadBackground('inbox',{cursor:'next',priority:pageReadPriority('inbox',{cursor:'next',priority})}),false);
+ for(const priority of [undefined,'pagination','selected','interactive','scroll-page'])assert.equal(pageReadBackground('inbox',{cursor:'next',priority:pageReadPriority('inbox',{cursor:'next',priority})}),false);
  assert.equal(pageReadBackground('inbox',{priority:'background'}),false);assert.equal(pageReadBackground('messages',{cursor:'next',priority:'background'}),false);assert.equal(pageReadBackground('transactions',{cursor:'next',priority:'background'}),false);
  for(const operation of ['inbox','messages'])assert.equal(pageReadBackground(operation,{background:true}),true);
 });
 test('only inbox cursor loads accept bounded client priority overrides',()=>{
- for(const priority of ['background','pagination','prefetch'])assert.equal(pageReadPriority('inbox',{cursor:'next',priority}),priority);
+ for(const priority of ['background','pagination','prefetch','scroll-page'])assert.equal(pageReadPriority('inbox',{cursor:'next',priority}),priority);
  for(const priority of [undefined,null,'selected','interactive','conversation','history',{},true])assert.equal(pageReadPriority('inbox',{cursor:'next',priority}),'pagination');
  assert.equal(pageReadPriority('inbox',{priority:'background'}),'interactive');
+ assert.equal(pageReadPriority('inbox',{priority:'scroll-page'}),'interactive');
  assert.equal(pageReadPriority('messages',{cursor:'next',priority:'background'}),'history');
  assert.equal(pageReadPriority('transactions',{cursor:'next',priority:'background'}),'pagination');
+ assert.equal(pageReadPriority('transactions',{cursor:'next',priority:'scroll-page'}),'pagination');
  assert.equal(pageReadPriority('messages',{preparing:true,cursor:'next',priority:'background'}),'history-prepare');
  assert.equal(pageReadPriority('inbox',{background:true,priority:'background'}),'refresh');
 });
@@ -77,6 +79,15 @@ test('fan demand rechecks soft quota reserve at dispatch, rejects only itself an
  const fan=scheduleLiveRead(scheduler,'fan_spend_batch',async()=>starts.push('fan'),{priority:'fan-visible'},{user_ids:['123']});const rejected=assert.rejects(fan,error=>error.status===429&&error.readReserved===true&&error.retryAfter===60);
  scheduler.observeQuota({limit:60,remaining:3,window:60,reset:60});await time.step();await rejected;assert.deepEqual(starts,['background']);
  const chat=scheduleLiveRead(scheduler,'messages',async()=>starts.push('conversation'),{priority:'conversation'});await time.step();await chat;assert.deepEqual(starts,['background','conversation']);finish();await background;
+});
+
+test('the visible profile keeps the same soft quota reserve as supplemental fan reads',async()=>{
+ const time=clock(),scheduler=createReadScheduler(time);let reads=0;
+ scheduler.observeQuota({limit:60,remaining:3,window:60,reset:60});
+ await assert.rejects(scheduleLiveRead(scheduler,'fan_profile',async()=>reads++,{priority:'fan-visible'},{conversation_id:'123'}),error=>error.status===429&&error.readReserved===true&&error.retryAfter===60);
+ assert.equal(reads,0);
+ await scheduleLiveRead(scheduler,'messages',async()=>reads++,{priority:'conversation'});
+ assert.equal(reads,1);
 });
 test('visible fan demand keeps hard cooldown and active-scope cancellation behavior',async()=>{
  const time=clock(),scheduler=createReadScheduler({...time,maxConcurrent:2});scheduler.block(5);let calls=0;

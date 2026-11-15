@@ -41,11 +41,11 @@ test('oversized or malformed pages fail their branch with no truncated-success c
  for(const bad of [()=>json({notifications:[],hasMore:true,cursor:null}),()=>json({notifications:'bad',hasMore:false}),()=>new Response('x'.repeat(2*1024*1024+1))]){const result=await run(async url=>new URL(url).searchParams.get('type')==='tip'?bad():json(page()));assert.equal(result.heads[2].error.status,503);assert.equal(result.heads.filter(x=>x.data).length,2)}
 });
 
-function fixture({role='owner',revoke=false,replaceBinding=false,limited=false,quota=false}={}){
+function fixture({role='owner',revoke=false,replaceBinding=false,limited=false,quota=false,permissionFailure}={}){
  const provider=[],rpc=[],auth=[];let roles=0,bindings=0;
  const handler=createLiveHandler({url:'https://auth.test',anonKey:'public-fixture',providerKey:'private-fixture',serviceKey:quota?'service-fixture':undefined,onFailure:()=>{},fetcher:async(url,options)=>{
   if(url.endsWith('/auth/v1/user')){auth.push(url);return json({id:'actor-fixture',email_confirmed_at:'confirmed'})}
-  if(url.includes('/rest/v1/rpc/')){const name=url.split('/').at(-1),body=JSON.parse(options.body);rpc.push({name,body});if(name==='bruff_my_workspaces')return json([{id:w,role:revoke&&++roles>1?'viewer':role}]);if(name==='bruff_live_authorize')return json(replaceBinding&&++bindings>1?'acct_replaced':'acct_fixture');if(name==='bruff_provider_read_gate')return json(body.op==='block'?{allowed:false,retryAfter:body.wait_seconds}:{allowed:true});throw Error('Unexpected RPC')}
+  if(url.includes('/rest/v1/rpc/')){const name=url.split('/').at(-1),body=JSON.parse(options.body);rpc.push({name,body});if(permissionFailure?.name===name&&rpc.filter(call=>call.name===name).length===permissionFailure.at)return json({detail:'private backend permission details'},permissionFailure.status);if(name==='bruff_my_workspaces')return json([{id:w,role:revoke&&++roles>1?'viewer':role}]);if(name==='bruff_live_authorize')return json(replaceBinding&&++bindings>1?'acct_replaced':'acct_fixture');if(name==='bruff_provider_read_gate')return json(body.op==='block'?{allowed:false,retryAfter:body.wait_seconds}:{allowed:true});throw Error('Unexpected RPC')}
   const u=new URL(url);provider.push({url:u,options});assert.equal(u.pathname,'/v1/accounts/acct_fixture/notifications');const headers=quota?{'x-ratelimit-limit':'60','x-ratelimit-remaining':'20','x-ratelimit-reset':'1900000000','x-ratelimit-window':'60'}:{};
   return limited&&u.searchParams.get('type')==='tip'?json({},429,{...headers,'Retry-After':'17'}):json(page(),200,headers);
  }});
@@ -63,6 +63,26 @@ test('the same owner/admin policy applies and denied workers cannot reach any pr
 
 test('role revocation or a binding change during the three reads hides the entire result',async()=>{
  for(const option of [{revoke:true},{replaceBinding:true}]){const f=fixture(option),response=await f.request();assert.equal(response.status,403);assert.equal(f.provider.length,3);assert.ok(!(await response.text()).includes('Fixture activity'))}
+});
+
+test('notification permission infrastructure failures are distinguished from revocation before and after provider reads',async()=>{
+ for(const operation of ['notification_heads','notifications']){
+  for(const name of ['bruff_my_workspaces','bruff_live_authorize']){
+   for(const at of [1,2]){
+    for(const [upstream,status,code,retry] of [[402,402,'SERVICE_RESTRICTED',null],[502,503,'READ_UNAVAILABLE','10'],[403,403,undefined,null]]){
+     const f=fixture({permissionFailure:{name,at,status:upstream}});
+     const response=await f.request({operation}),body=await response.json();
+     assert.equal(response.status,status,`${operation} ${name} check ${at}, backend ${upstream}`);
+     assert.equal(body.code,code);
+     assert.equal(response.headers.get('Retry-After'),retry);
+     assert.equal(body.data,undefined);
+     assert.ok(!JSON.stringify(body).includes('private backend'));
+     assert.equal(f.provider.length,at===1?0:operation==='notification_heads'?3:1);
+     assert.equal(f.rpc.filter(call=>call.name===name).length,at);
+    }
+   }
+  }
+ }
 });
 
 test('batch endpoints never accept cursor, arbitrary type, extra fan, models or caller URLs',async()=>{

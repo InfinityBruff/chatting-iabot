@@ -14,6 +14,18 @@ test('a slow background profile leaves the second slot available for a newly ope
 test('cold inbox and selected conversation may overlap, but a third read must wait',async()=>{const c=fixture(),s=createReadScheduler({...c,maxConcurrent:2});let active=0,peak=0;const releases=[];const hold=()=>new Promise(resolve=>{active++;peak=Math.max(peak,active);releases.push(()=>{active--;resolve()})});const one=s.primary(hold);const two=s.primary(hold);const second=c.flush();await Promise.resolve();let thirdStarted=false;const three=s.primary(async()=>{thirdStarted=true;peak=Math.max(peak,++active);active--});assert.equal(active,2);assert.equal(thirdStarted,false);releases[0]();await one;await c.flush();await three;assert.equal(thirdStarted,true);releases[1]();await second;await two;assert.equal(peak,2)});
 test('conversation opening and explicit history precede sidebar pagination; read-ahead cannot delay startup inbox',async()=>{const c=fixture(),s=createReadScheduler(c),calls=[];let release;const occupied=s.primary(()=>new Promise(r=>release=r));const prepare=s.primary(async()=>calls.push('prepare'),undefined,'history-prepare'),inbox=s.primary(async()=>calls.push('inbox'),undefined,'interactive'),page=s.primary(async()=>calls.push('sidebar-page'),undefined,'pagination'),history=s.primary(async()=>calls.push('history'),undefined,'history'),opening=s.primary(async()=>calls.push('conversation'),undefined,'conversation');release();await occupied;for(let i=0;i<5;i++)await c.flush();await Promise.all([prepare,inbox,page,history,opening]);assert.deepEqual(calls,['conversation','inbox','history','sidebar-page','prepare'])});
 
+test('requested scroll preserves profile priority and yields to supplemental fan reads after two turns', async () => {
+ const clock=fixture(), scheduler=createReadScheduler({...clock,maxConcurrent:2}), starts=[];
+ let release;
+ const occupied=scheduler.primary(()=>new Promise(resolve=>{release=resolve}),undefined,'conversation');
+ const read=(label,priority)=>scheduler.primary(async()=>starts.push([label,clock.now()]),undefined,priority);
+ const pending=[read('spend','fan-visible'),read('other fan detail','fan-visible'),read('inbox scroll','scroll-page'),read('history','history'),read('profile','fan-profile'),read('another scroll','scroll-page'),read('initial fill','pagination'),read('new conversation','conversation')];
+ for(let index=0;index<pending.length;index++)await clock.flush();
+ await Promise.all(pending);
+ assert.deepEqual(starts,[['new conversation',200],['profile',400],['history',600],['inbox scroll',800],['spend',1000],['another scroll',1200],['other fan detail',1400],['initial fill',1600]]);
+ release();await occupied;
+});
+
 test('vault reads get interactive capacity while audience scans remain background and mutations bypass both',async()=>{for(const op of ['vault_media','vault_categories'])assert.equal(foregroundReads.has(op),true);for(const op of ['collections','collection_fans','collection_detail'])assert.equal(secondaryReads.has(op),true);for(const op of ['upload','prepare_send','send_message','like_message','native_activate','native_cancel','collection_add']){assert.equal(secondaryReads.has(op),false);assert.equal(foregroundReads.has(op),false)}const c=fixture(),scheduler=createReadScheduler(c),order=[];const scan=scheduler.secondary(async()=>order.push('audience'));await scheduler.primary(async()=>order.push('vault'));await c.flush();await scan;assert.deepEqual(order,['vault','audience'])});
 
 const financialReads=['earnings','monthly','balances','transactions'];

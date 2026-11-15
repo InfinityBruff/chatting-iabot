@@ -15,6 +15,8 @@ import {actionNames,liveAction,mediaView} from './actions.js';
 import {createTypingResponse} from './typing-stream.js';
 const origins=new Set(['https://bruff-workspace.pages.dev','https://chatting-iabot-raul.infinitybruff.chatgpt.site']);
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const startupRead=operation=>['accounts','inbox','messages'].includes(operation);
+const notificationRead=operation=>operation==='notification_heads'||operation==='notifications';
 const pick=(obj,keys)=>Object.fromEntries(keys.filter(k=>obj?.[k]!==undefined).map(k=>[k,obj[k]]));
 export async function readOnlinePresence({binding,providerKey,fetcher,cursor,signal,readPriority}){
  // Bounded pages; the client follows all cursors without delaying inbox loading.
@@ -103,6 +105,7 @@ export function createLiveHandler({url,anonKey,providerKey,serviceKey,readSlotEn
    if(readQuota&&['inbox','messages','fan_spend_batch','presence','profile','fan_profile','fan_spend','fan_history','fan_activity','earnings','monthly','balances','transactions','notification_heads',...communityNames].includes(diagnosticOperation))body={...body,readQuota};
    return new Response(JSON.stringify(body),{status,headers});
   };
+  const serviceRestricted=()=>reply(402,{code:'SERVICE_RESTRICTED',error:'El servicio de BRUFF está temporalmente restringido por cuota. Inténtalo más tarde.'});
   if(origin&&!origins.has(origin))return reply(403,{error:'Origen no permitido'});
   if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
   if(request.method!=='POST')return reply(405,{error:'Método no permitido'});
@@ -122,7 +125,9 @@ export function createLiveHandler({url,anonKey,providerKey,serviceKey,readSlotEn
   try{
    const authHeaders={apikey:anonKey,Authorization:authorization,'Content-Type':'application/json'};
    const user=await fetcher(url+'/auth/v1/user',{headers:authHeaders,signal:AbortSignal.timeout(15000)});
+   if(user.status===402)return serviceRestricted();
    if(user.status>=500){failureKind='auth_service';headers['Retry-After']='10';return reply(503,{code:'AUTH_UNAVAILABLE',retryAfter:10,error:'No se pudo verificar el acceso. El servicio no responde. Inténtalo de nuevo más tarde.'})}
+   if(user.status===401||user.status===403)return reply(401,{error:'Sesión no válida'});
    const identity=await user.json();if(!user.ok||!identity.id||!identity.email_confirmed_at)return reply(401,{error:'Sesión no válida'});
    const reader=request.body?.getReader();if(!reader)return reply(400,{error:'Faltan datos'});
    const multipart=request.headers.get('content-type')?.startsWith('multipart/form-data;');
@@ -138,7 +143,16 @@ export function createLiveHandler({url,anonKey,providerKey,serviceKey,readSlotEn
    if((Object.hasOwn(input,'liked')||Object.hasOwn(input,'action_id'))&&input.operation!=='like_message'||Object.hasOwn(input,'replyTo')&&input.operation!=='prepare_send')return reply(400,{error:'Consulta no válida'});
    cancelableRead=['messages','inbox','monthly','balances','transactions','fan_profile','fan_history','fan_spend','fan_spend_batch','fan_activity','presence','notification_heads'].includes(input.operation)||input.operation==='earnings'&&input.category!=null;
    const notificationSignal=input.operation==='notification_heads'?AbortSignal.any([request.signal,AbortSignal.timeout(25000)]):null;
-   const rpc=async(name,body)=>{const r=await fetcher(url+'/rest/v1/rpc/'+name,{method:'POST',headers:authHeaders,body:JSON.stringify(body),signal:notificationSignal?AbortSignal.any([notificationSignal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000)});if(!r.ok)throw Error(['accounts','inbox','messages','typing_stream'].includes(input.operation)&&![401,403].includes(r.status)?'read_database':'access');return r.json()};
+   const rpc=async(name,body)=>{
+    const r=await fetcher(url+'/rest/v1/rpc/'+name,{method:'POST',headers:authHeaders,body:JSON.stringify(body),signal:notificationSignal?AbortSignal.any([notificationSignal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000)});
+    if(!r.ok){
+     const startup=startupRead(input.operation),notifications=notificationRead(input.operation);
+     if(r.status===402&&(startup||notifications))throw Error('read_service_restricted');
+     if(((startup||input.operation==='typing_stream')&&![401,403].includes(r.status))||(notifications&&r.status>=500))throw Error('read_database');
+     throw Error('access');
+    }
+    return r.json();
+   };
    if(input.operation==='accounts'){const [accounts,chatSafety]=await Promise.all([rpc('bruff_live_accounts',{w:input.workspace_id}),rpc('bruff_chat_status',{w:input.workspace_id})]);return reply(200,{accounts,writeEnabled,chatSafety})}
    if(!uuid.test(input.creator_id))return reply(400,{error:'Modelo inválida'});
    const permission=['like_message','automation_audience','automation_prepare','native_activate','native_queue','native_cancel'].includes(input.operation)?'send':['transactions','earnings','monthly','balances'].includes(input.operation)?'analytics':input.operation.startsWith('vault_')?'vault':actionNames.includes(input.operation)?'send':'read';
@@ -332,9 +346,14 @@ export function createLiveHandler({url,anonKey,providerKey,serviceKey,readSlotEn
    if(cancelableRead&&request.signal.aborted)return reply(499,{error:'Consulta cancelada'});
    return reply(200,{data,observedAt:new Date().toISOString()});
   }catch(e){if(cancelableRead&&request.signal.aborted)return reply(499,{error:'Consulta cancelada'});failureKind=['TypeError','ReferenceError','SyntaxError','TimeoutError','AbortError'].includes(e?.name)?e.name:['schema','provider','input','category','read_guard','read_slot','read_database'].includes(e?.message)?e.message:'unexpected';providerStatus=e?.providerStatus;
+   if(e.message==='read_service_restricted')return serviceRestricted();
    if(e?.providerStatus===429){const retryAfter=Number.isInteger(e.retryAfter)&&e.retryAfter>0?e.retryAfter:60;headers['Retry-After']=String(retryAfter);return reply(429,{error:'El proveedor limita las consultas. Se conserva el avance; espera antes de actualizar.',providerStatus:429,retryAfter})}
    const status=e.message==='access'?403:['ticket','input'].includes(e.message)?400:503;
-   if(status===503&&['accounts','inbox','messages'].includes(diagnosticOperation)){headers['Retry-After']='10';return reply(503,{code:'READ_UNAVAILABLE',retryAfter:10,error:diagnosticOperation==='accounts'?'No se pudieron cargar las modelos. El servidor no responde. Se reintentará automáticamente.':diagnosticOperation==='inbox'?'No se pudo cargar la lista de chats. El servidor no responde. Se reintentará automáticamente.':'No se pudo cargar el historial. El servidor no responde. Se reintentará automáticamente.'})}
+   if(status===503&&startupRead(diagnosticOperation)){headers['Retry-After']='10';return reply(503,{code:'READ_UNAVAILABLE',retryAfter:10,error:diagnosticOperation==='accounts'?'No se pudieron cargar las modelos. El servidor no responde. Se reintentará automáticamente.':diagnosticOperation==='inbox'?'No se pudo cargar la lista de chats. El servidor no responde. Se reintentará automáticamente.':'No se pudo cargar el historial. El servidor no responde. Se reintentará automáticamente.'})}
+   if(notificationRead(diagnosticOperation)&&e.message==='read_database'){
+    headers['Retry-After']='10';
+    return reply(503,{code:'READ_UNAVAILABLE',retryAfter:10,error:'No se pudieron comprobar las notificaciones. El servidor no responde. Inténtalo más tarde.'});
+   }
    return reply(status,{error:e.message==='access'?'No tienes acceso a esta modelo o apartado.':e.message==='input'?'Revisa los parámetros de la consulta.':e.message==='ticket'?'La selección ha caducado o no pertenece a esta cuenta. Vuelve a seleccionar los archivos.':'No se pudo confirmar la operación. Si estabas enviando, conserva la revisión y consulta el historial antes de crear otro mensaje.'})}
  };
 }
